@@ -1,0 +1,10 @@
+{
+  "name": "@effective-viewport/sync-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/generate-icons.mjs && node scripts/check-extension.mjs",
+    "generate:icons": "node scripts/generate-icons.mjs"
+  }
+}

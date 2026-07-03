@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Effective Viewport Sync</title>
+    <link rel="stylesheet" href="src/popup.css" />
+  </head>
+  <body>
+    <main class="popup">
+      <header class="popup__header">
+        <img alt="" class="popup__mark" src="icons/brand-mark.svg" />
+        <div>
+          <strong>Effective Viewport</strong>
+          <span>Sync extension</span>
+        </div>
+      </header>
+      <button class="popup__action" id="open-effective-viewport" type="button">
+        Open in Effective Viewport
+      </button>
+      <p class="popup__hint" id="popup-status">
+        Opens the active tab in the canvas with real effective viewport checks.
+      </p>
+    </main>
+    <script src="src/popup.js"></script>
+  </body>
+</html>
