@@ -1,6 +1,29 @@
 /* global chrome */
 
 (() => {
+  // Defense in depth: mirrors src/app-origins.js (content scripts cannot import modules).
+  // The service worker enforces the same allowlist on every app-only message.
+  const isAllowedAppOrigin = (origin) => {
+    if (origin === 'https://effectiveviewport.com') {
+      return true;
+    }
+
+    try {
+      const url = new URL(origin);
+      return (
+        url.origin === origin &&
+        url.protocol === 'http:' &&
+        (url.hostname === 'localhost' || url.hostname === '127.0.0.1')
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  if (window.top !== window || !isAllowedAppOrigin(window.location.origin)) {
+    return;
+  }
+
   const cleanupKey = '__effectiveViewportAppBridgeCleanup';
 
   if (typeof globalThis[cleanupKey] === 'function') {

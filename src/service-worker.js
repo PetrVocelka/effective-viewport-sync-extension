@@ -1,5 +1,7 @@
 /* global chrome */
 
+import { isAllowedAppOrigin } from './app-origins.js';
+
 const RUNTIME_APP_SYNC_STATE = 'EV_APP_SYNC_STATE';
 const RUNTIME_AUDIT_RESULT = 'EV_AUDIT_RESULT';
 const RUNTIME_ALLOW_BLOCKED_IFRAMES = 'EV_ALLOW_BLOCKED_IFRAMES';
@@ -25,12 +27,57 @@ const FRAME_HEADER_RULE_ID_OFFSET = 100000;
 const SESSION_STATE_REBROADCAST_DELAYS_MS = [80, 250, 750, 1500, 3000, 6000];
 const TRACKED_NAVIGATION_INTENT_WINDOW_MS = 30000;
 
+const APP_ONLY_MESSAGE_TYPES = new Set([
+  RUNTIME_APP_SYNC_STATE,
+  RUNTIME_ALLOW_BLOCKED_IFRAMES,
+  RUNTIME_CAPTURE_VISIBLE_TAB,
+  RUNTIME_DOWNLOAD_CAPTURE,
+]);
+
 const tabSessions = new Map();
+
+function getSenderOrigin(sender) {
+  if (typeof sender.origin === 'string') {
+    return sender.origin;
+  }
+
+  try {
+    return new URL(sender.url).origin;
+  } catch {
+    return null;
+  }
+}
+
+function isAppSender(sender) {
+  if (sender.frameId !== 0 || sender.tab?.id === undefined) {
+    return false;
+  }
+
+  // Both origin and url must agree with the allowlist when present.
+  const origin = getSenderOrigin(sender);
+  let urlOrigin = origin;
+
+  if (typeof sender.url === 'string') {
+    try {
+      urlOrigin = new URL(sender.url).origin;
+    } catch {
+      return false;
+    }
+  }
+
+  return isAllowedAppOrigin(origin) && isAllowedAppOrigin(urlOrigin);
+}
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const tabId = sender.tab?.id;
 
   if (tabId === undefined || !isRecord(message)) {
+    return;
+  }
+
+  if (APP_ONLY_MESSAGE_TYPES.has(message.type) && !isAppSender(sender)) {
+    // Only the app's top frame may drive these; never answer anything else.
+    sendResponse({ ok: false, error: 'Request rejected: sender is not the Effective Viewport app.' });
     return;
   }
 
@@ -179,8 +226,14 @@ function persistAppOrigin(rawUrl) {
   }
 
   try {
+    const origin = new URL(rawUrl).origin;
+
+    if (!isAllowedAppOrigin(origin)) {
+      return;
+    }
+
     chrome.storage.local.set({
-      effectiveViewportAppOrigin: new URL(rawUrl).origin,
+      effectiveViewportAppOrigin: origin,
     });
   } catch {
     // App origin is only a popup convenience; sync still works without it.
@@ -315,6 +368,15 @@ async function handleVisibleTabCapture(sender, payload) {
 
   if (!session?.state || session.state.sessionId !== payload.sessionId) {
     return { ok: false, error: 'Sync session is not ready yet.' };
+  }
+
+  const [activeTab] =
+    windowId === undefined
+      ? await chrome.tabs.query({ active: true, currentWindow: true })
+      : await chrome.tabs.query({ active: true, windowId });
+
+  if (activeTab?.id !== tabId) {
+    return { ok: false, error: 'The Effective Viewport tab is not the active tab.' };
   }
 
   const dataUrl =
