@@ -16,6 +16,8 @@
   const appExtensionReadyMessage = 'effective-viewport:extension-ready';
   const appAllowBlockedIframesMessage = 'effective-viewport:allow-blocked-iframes';
   const appAllowBlockedIframesResultMessage = 'effective-viewport:allow-blocked-iframes-result';
+  const appProbePreviewUrlMessage = 'effective-viewport:probe-preview-url';
+  const appProbePreviewUrlResultMessage = 'effective-viewport:probe-preview-url-result';
   const appCaptureVisibleTabMessage = 'effective-viewport:capture-visible-tab';
   const appCaptureVisibleTabResultMessage = 'effective-viewport:capture-visible-tab-result';
   const appDownloadCaptureMessage = 'effective-viewport:download-capture';
@@ -25,6 +27,7 @@
   const runtimeAppSyncStateMessage = 'EV_APP_SYNC_STATE';
   const runtimeAuditResultMessage = 'EV_AUDIT_RESULT';
   const runtimeAllowBlockedIframesMessage = 'EV_ALLOW_BLOCKED_IFRAMES';
+  const runtimeProbePreviewUrlMessage = 'EV_PROBE_PREVIEW_URL';
   const runtimeCaptureVisibleTabMessage = 'EV_CAPTURE_VISIBLE_TAB';
   const runtimeDownloadCaptureMessage = 'EV_DOWNLOAD_CAPTURE';
   const runtimeTrackedNavigationMessage = 'EV_TRACKED_NAVIGATION';
@@ -81,6 +84,11 @@
 
     if (isAppAllowBlockedIframesRequest(event.data)) {
       sendAllowBlockedIframesRequest(event.data);
+      return;
+    }
+
+    if (isAppProbePreviewUrlRequest(event.data)) {
+      sendProbePreviewUrlRequest(event.data);
       return;
     }
 
@@ -169,6 +177,8 @@
             sessionId: request.sessionId,
             requestId: request.requestId,
             url: request.url,
+            domains: Array.isArray(request.domains) ? request.domains : undefined,
+            remember: Boolean(request.remember),
           },
         })
         .then((response) => {
@@ -178,6 +188,7 @@
               sessionId: request.sessionId,
               requestId: request.requestId,
               ok: Boolean(response?.ok),
+              domains: Array.isArray(response?.domains) ? response.domains : undefined,
               error: typeof response?.error === 'string' ? response.error : undefined,
             },
             window.location.origin,
@@ -192,6 +203,57 @@
       postAllowBlockedIframesError(request, fallbackError);
       postExtensionStatus(request.sessionId, false);
     }
+  }
+
+  function sendProbePreviewUrlRequest(request) {
+    const fallbackError = 'Could not inspect this URL via the Sync extension.';
+
+    try {
+      chrome.runtime
+        .sendMessage({
+          type: runtimeProbePreviewUrlMessage,
+          payload: {
+            sessionId: request.sessionId,
+            requestId: request.requestId,
+            url: request.url,
+            embedderOrigin: window.location.origin,
+          },
+        })
+        .then((response) => {
+          window.postMessage(
+            {
+              type: appProbePreviewUrlResultMessage,
+              sessionId: request.sessionId,
+              requestId: request.requestId,
+              ok: Boolean(response?.ok),
+              result: response?.result,
+              error: typeof response?.error === 'string' ? response.error : undefined,
+            },
+            window.location.origin,
+          );
+          postExtensionStatus(request.sessionId, true);
+        })
+        .catch(() => {
+          postProbePreviewUrlError(request, fallbackError);
+          postExtensionStatus(request.sessionId, false);
+        });
+    } catch {
+      postProbePreviewUrlError(request, fallbackError);
+      postExtensionStatus(request.sessionId, false);
+    }
+  }
+
+  function postProbePreviewUrlError(request, error) {
+    window.postMessage(
+      {
+        type: appProbePreviewUrlResultMessage,
+        sessionId: request.sessionId,
+        requestId: request.requestId,
+        ok: false,
+        error,
+      },
+      window.location.origin,
+    );
   }
 
   function postAllowBlockedIframesError(request, error) {
@@ -342,6 +404,22 @@
       value &&
       typeof value === 'object' &&
       value.type === appAllowBlockedIframesMessage &&
+      value.source === 'effective-viewport' &&
+      typeof value.sessionId === 'string' &&
+      typeof value.requestId === 'string' &&
+      typeof value.url === 'string' &&
+      (value.remember === undefined || typeof value.remember === 'boolean') &&
+      (value.domains === undefined ||
+        (Array.isArray(value.domains) &&
+          value.domains.every((domain) => typeof domain === 'string')))
+    );
+  }
+
+  function isAppProbePreviewUrlRequest(value) {
+    return (
+      value &&
+      typeof value === 'object' &&
+      value.type === appProbePreviewUrlMessage &&
       value.source === 'effective-viewport' &&
       typeof value.sessionId === 'string' &&
       typeof value.requestId === 'string' &&

@@ -3,6 +3,7 @@
 const RUNTIME_APP_SYNC_STATE = 'EV_APP_SYNC_STATE';
 const RUNTIME_AUDIT_RESULT = 'EV_AUDIT_RESULT';
 const RUNTIME_ALLOW_BLOCKED_IFRAMES = 'EV_ALLOW_BLOCKED_IFRAMES';
+const RUNTIME_PROBE_PREVIEW_URL = 'EV_PROBE_PREVIEW_URL';
 const RUNTIME_CAPTURE_VISIBLE_TAB = 'EV_CAPTURE_VISIBLE_TAB';
 const RUNTIME_DOWNLOAD_CAPTURE = 'EV_DOWNLOAD_CAPTURE';
 const RUNTIME_TRACKED_NAVIGATION = 'EV_TRACKED_NAVIGATION';
@@ -22,10 +23,16 @@ const RUNTIME_REPLAY_SCROLL_PROGRESS = 'EV_REPLAY_SCROLL_PROGRESS';
 const FRAME_AGENT_SCRIPT = 'src/frame-agent.js';
 const FRAME_AGENT_INJECTION_THROTTLE_MS = 3000;
 const FRAME_HEADER_RULE_ID_OFFSET = 100000;
+const ALLOWED_DOMAINS_STORAGE_KEY = 'evAllowedDomainsByTab';
+const REMEMBERED_DOMAINS_STORAGE_KEY = 'evRememberedPreviewDomains';
+const PROBE_MAX_REDIRECTS = 8;
+const PROBE_TIMEOUT_MS = 7500;
+const PROBE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const SESSION_STATE_REBROADCAST_DELAYS_MS = [80, 250, 750, 1500, 3000, 6000];
 const TRACKED_NAVIGATION_INTENT_WINDOW_MS = 30000;
 
 const tabSessions = new Map();
+const tabAllowedDomainsCache = new Map();
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const tabId = sender.tab?.id;
@@ -39,6 +46,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       handleAllowBlockedIframes(tabId, message.payload)
         .then(sendResponse)
         .catch(() => sendResponse({ ok: false, error: 'Could not allow blocked iframes.' }));
+      return true;
+    case RUNTIME_PROBE_PREVIEW_URL:
+      handleProbePreviewUrl(tabId, sender, message.payload)
+        .then(sendResponse)
+        .catch(() => sendResponse({ ok: false, error: 'Could not inspect this URL.' }));
       return true;
     case RUNTIME_CAPTURE_VISIBLE_TAB:
       handleVisibleTabCapture(sender, message.payload)
@@ -84,6 +96,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabSessions.delete(tabId);
+  tabAllowedDomainsCache.delete(tabId);
+  clearTabAllowedDomains(tabId);
   removeFrameHeaderRule(tabId);
 });
 
@@ -349,18 +363,35 @@ async function handleAllowBlockedIframes(tabId, payload) {
     return { ok: false, error: 'Invalid iframe permission request.' };
   }
 
-  const session = tabSessions.get(tabId);
-
-  if (!session?.state || session.state.sessionId !== payload.sessionId) {
-    return { ok: false, error: 'Sync session is not ready yet.' };
+  const nextDomains = new Set(getRequestDomains(payload.url));
+  if (Array.isArray(payload.domains)) {
+    for (const rawDomain of payload.domains) {
+      if (typeof rawDomain === 'string') {
+        for (const expanded of expandDomainVariants(rawDomain)) {
+          nextDomains.add(expanded);
+        }
+      }
+    }
   }
 
-  const requestDomains = getRequestDomains(payload.url);
-
-  if (requestDomains.length === 0) {
+  if (nextDomains.size === 0) {
     return { ok: false, error: 'The URL could not be matched to a domain.' };
   }
 
+  // Accumulate allowed domains for this tab so redirect chains and multiple tested sites keep working.
+  const requestDomains = await applyTabAllowedDomains(tabId, nextDomains);
+
+  if (payload.remember) {
+    await addRememberedDomains(nextDomains);
+  }
+
+  return { ok: true, domains: requestDomains, remembered: Boolean(payload.remember) };
+}
+
+async function applyTabAllowedDomains(tabId, additionalDomains) {
+  const existingDomains = await getTabAllowedDomains(tabId);
+  const mergedDomains = new Set([...existingDomains, ...additionalDomains]);
+  const requestDomains = [...mergedDomains];
   const ruleId = getFrameHeaderRuleId(tabId);
 
   await chrome.declarativeNetRequest.updateSessionRules({
@@ -387,7 +418,469 @@ async function handleAllowBlockedIframes(tabId, payload) {
     ],
   });
 
-  return { ok: true, domains: requestDomains };
+  await setTabAllowedDomains(tabId, mergedDomains);
+  return requestDomains;
+}
+
+async function handleProbePreviewUrl(tabId, sender, payload) {
+  if (!isProbePreviewUrlPayload(payload)) {
+    return { ok: false, error: 'Invalid preview probe request.' };
+  }
+
+  const embedderOrigin =
+    typeof payload.embedderOrigin === 'string' && payload.embedderOrigin
+      ? payload.embedderOrigin
+      : getOriginFromUrl(sender.url);
+
+  const probeResult = await probePreviewUrl(payload.url, embedderOrigin);
+
+  if (probeResult.status === 'blocked-by-headers' && probeResult.domains.length > 0) {
+    const allowedDomains = await getTabAllowedDomains(tabId);
+    const allCoveredInTab = probeResult.domains.every((domain) => allowedDomains.has(domain));
+    if (allCoveredInTab) {
+      return {
+        ok: true,
+        result: {
+          status: 'ok',
+          finalUrl: probeResult.finalUrl,
+          domains: probeResult.domains,
+          httpStatus: probeResult.httpStatus,
+          allowedByExtension: true,
+        },
+      };
+    }
+
+    const rememberedDomains = await getRememberedDomains();
+    const allRemembered = probeResult.domains.every((domain) => rememberedDomains.has(domain));
+    if (allRemembered) {
+      // Auto-apply a tab-scoped session rule for remembered domains so normal tabs stay untouched.
+      await applyTabAllowedDomains(tabId, probeResult.domains);
+      return {
+        ok: true,
+        result: {
+          status: 'ok',
+          finalUrl: probeResult.finalUrl,
+          domains: probeResult.domains,
+          httpStatus: probeResult.httpStatus,
+          allowedByExtension: true,
+        },
+      };
+    }
+  }
+
+  return { ok: true, result: probeResult };
+}
+
+async function probePreviewUrl(rawUrl, embedderOrigin) {
+  const normalized = normalizeUrlLikeInput(rawUrl);
+  if (!normalized) {
+    return {
+      status: 'invalid-url',
+      finalUrl: rawUrl,
+      domains: [],
+      errorDetail: 'Malformed URL.',
+    };
+  }
+
+  let currentUrl;
+  try {
+    currentUrl = new URL(normalized);
+  } catch {
+    return {
+      status: 'invalid-url',
+      finalUrl: rawUrl,
+      domains: [],
+      errorDetail: 'Malformed URL.',
+    };
+  }
+
+  if (currentUrl.protocol !== 'http:' && currentUrl.protocol !== 'https:') {
+    return {
+      status: 'invalid-url',
+      finalUrl: rawUrl,
+      domains: [],
+      errorDetail: `Unsupported protocol: ${currentUrl.protocol}`,
+    };
+  }
+
+  const domains = new Set(expandDomainVariants(currentUrl.hostname));
+  const visited = new Set([currentUrl.toString()]);
+  const controller = new AbortController();
+  const timeoutId = globalThis.setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+
+  try {
+    let response = null;
+
+    for (let hop = 0; hop <= PROBE_MAX_REDIRECTS; hop += 1) {
+      response = await fetch(currentUrl.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        },
+      });
+
+      void response.body?.cancel?.().catch(() => {});
+
+      if (PROBE_REDIRECT_STATUSES.has(response.status)) {
+        const location = response.headers.get('location');
+        if (!location) {
+          break;
+        }
+
+        let nextUrl;
+        try {
+          nextUrl = new URL(location, currentUrl);
+        } catch {
+          break;
+        }
+
+        if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+          return {
+            status: 'invalid-url',
+            finalUrl: nextUrl.toString(),
+            domains: [...domains],
+            errorDetail: `Redirected to unsupported protocol: ${nextUrl.protocol}`,
+          };
+        }
+
+        for (const domain of expandDomainVariants(nextUrl.hostname)) {
+          domains.add(domain);
+        }
+
+        const nextHref = nextUrl.toString();
+        if (visited.has(nextHref) || hop === PROBE_MAX_REDIRECTS) {
+          return {
+            status: 'redirect-loop',
+            finalUrl: nextHref,
+            domains: [...domains],
+            httpStatus: response.status,
+            errorDetail: 'Too many redirects or circular redirect detected.',
+          };
+        }
+
+        visited.add(nextHref);
+        currentUrl = nextUrl;
+        continue;
+      }
+
+      break;
+    }
+
+    if (!response) {
+      return {
+        status: 'unreachable',
+        finalUrl: currentUrl.toString(),
+        domains: [...domains],
+        errorDetail: 'No response received.',
+      };
+    }
+
+    const targetOrigin = currentUrl.origin;
+    const cspHeader = response.headers.get('content-security-policy');
+    const cspCheck = parseFrameAncestorsPolicy(cspHeader, embedderOrigin, targetOrigin);
+
+    if (cspCheck.blocked) {
+      return {
+        status: 'blocked-by-headers',
+        finalUrl: currentUrl.toString(),
+        domains: [...domains],
+        httpStatus: response.status,
+        blockReason: 'csp-frame-ancestors',
+        headerName: 'Content-Security-Policy',
+        headerValue: cspCheck.directive ?? cspHeader ?? undefined,
+      };
+    }
+
+    const xfoHeader =
+      response.headers.get('x-frame-options') ?? response.headers.get('frame-options');
+    const xfoCheck = parseXFrameOptions(xfoHeader, embedderOrigin, targetOrigin);
+
+    if (xfoCheck.blocked) {
+      return {
+        status: 'blocked-by-headers',
+        finalUrl: currentUrl.toString(),
+        domains: [...domains],
+        httpStatus: response.status,
+        blockReason: 'x-frame-options',
+        headerName: 'X-Frame-Options',
+        headerValue: xfoCheck.value ?? xfoHeader ?? undefined,
+      };
+    }
+
+    return {
+      status: 'ok',
+      finalUrl: currentUrl.toString(),
+      domains: [...domains],
+      httpStatus: response.status,
+    };
+  } catch (error) {
+    if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
+      return {
+        status: 'timeout',
+        finalUrl: currentUrl.toString(),
+        domains: [...domains],
+        errorDetail: `Timed out after ${Math.round(PROBE_TIMEOUT_MS / 1000)}s.`,
+      };
+    }
+
+    return {
+      status: 'unreachable',
+      finalUrl: currentUrl.toString(),
+      domains: [...domains],
+      errorDetail: error instanceof Error ? error.message : 'Network error.',
+    };
+  } finally {
+    globalThis.clearTimeout(timeoutId);
+  }
+}
+
+function parseXFrameOptions(headerValue, embedderOrigin, targetOrigin) {
+  if (!headerValue) {
+    return { blocked: false, value: null };
+  }
+
+  const rawTokens = headerValue
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  for (const raw of rawTokens) {
+    const upper = raw.toUpperCase();
+    if (upper === 'DENY') {
+      return { blocked: true, value: raw };
+    }
+    if (upper === 'SAMEORIGIN') {
+      if (
+        !embedderOrigin ||
+        !targetOrigin ||
+        embedderOrigin.toLowerCase() !== targetOrigin.toLowerCase()
+      ) {
+        return { blocked: true, value: raw };
+      }
+      continue;
+    }
+    if (upper.startsWith('ALLOW-FROM')) {
+      const allowed = raw.slice('ALLOW-FROM'.length).trim();
+      try {
+        const allowedOrigin = new URL(allowed).origin.toLowerCase();
+        if (!embedderOrigin || embedderOrigin.toLowerCase() !== allowedOrigin) {
+          return { blocked: true, value: raw };
+        }
+      } catch {
+        return { blocked: true, value: raw };
+      }
+    }
+  }
+
+  return { blocked: false, value: null };
+}
+
+function parseFrameAncestorsPolicy(cspHeader, embedderOrigin, targetOrigin) {
+  if (!cspHeader) {
+    return { blocked: false, directive: null };
+  }
+
+  const policies = cspHeader.split(',');
+  for (const policy of policies) {
+    const directives = policy.split(';');
+    for (const rawDirective of directives) {
+      const trimmed = rawDirective.trim();
+      if (!/^frame-ancestors(?:\s|$)/i.test(trimmed)) {
+        continue;
+      }
+
+      const sources = trimmed
+        .slice('frame-ancestors'.length)
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+
+      if (sources.length === 0) {
+        return { blocked: true, directive: trimmed };
+      }
+
+      const allowed = sources.some((source) =>
+        matchesCspSource(source, embedderOrigin, targetOrigin),
+      );
+      if (!allowed) {
+        return { blocked: true, directive: trimmed };
+      }
+    }
+  }
+
+  return { blocked: false, directive: null };
+}
+
+function matchesCspSource(source, embedderOrigin, targetOrigin) {
+  const lower = source.toLowerCase();
+  if (lower === "'none'") {
+    return false;
+  }
+  if (lower === '*') {
+    return true;
+  }
+  if (lower === "'self'") {
+    return Boolean(
+      embedderOrigin &&
+        targetOrigin &&
+        embedderOrigin.toLowerCase() === targetOrigin.toLowerCase(),
+    );
+  }
+  if (!embedderOrigin) {
+    return false;
+  }
+
+  let embedder;
+  try {
+    embedder = new URL(embedderOrigin);
+  } catch {
+    return false;
+  }
+
+  if (/^[a-z][a-z0-9+.-]*:$/.test(lower)) {
+    return embedder.protocol.toLowerCase() === lower;
+  }
+
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(lower);
+  const candidate = hasScheme ? lower : `${embedder.protocol}//${lower}`;
+
+  if (candidate.includes('*.')) {
+    const match = candidate.match(/^([a-z][a-z0-9+.-]*:)\/\/\*\.([^/:]+)(?::(\d+|\*))?/i);
+    if (!match) {
+      return false;
+    }
+    const [, scheme, baseHost, port] = match;
+    if (hasScheme && embedder.protocol.toLowerCase() !== scheme.toLowerCase()) {
+      return false;
+    }
+    if (!embedder.hostname.toLowerCase().endsWith(`.${baseHost.toLowerCase()}`)) {
+      return false;
+    }
+    if (port && port !== '*') {
+      const embedPort = embedder.port || (embedder.protocol === 'https:' ? '443' : '80');
+      return embedPort === port;
+    }
+    return true;
+  }
+
+  try {
+    const parsedSource = new URL(candidate);
+    if (hasScheme && parsedSource.protocol !== embedder.protocol) {
+      return false;
+    }
+    if (parsedSource.hostname.toLowerCase() !== embedder.hostname.toLowerCase()) {
+      return false;
+    }
+    if (parsedSource.port) {
+      const embedPort = embedder.port || (embedder.protocol === 'https:' ? '443' : '80');
+      return embedPort === parsedSource.port;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function getTabAllowedDomains(tabId) {
+  const cached = tabAllowedDomainsCache.get(tabId);
+  if (cached) {
+    return new Set(cached);
+  }
+
+  try {
+    const stored = await chrome.storage.session?.get?.(ALLOWED_DOMAINS_STORAGE_KEY);
+    const byTab = stored?.[ALLOWED_DOMAINS_STORAGE_KEY];
+    const list = Array.isArray(byTab?.[String(tabId)]) ? byTab[String(tabId)] : [];
+    const domains = new Set(list.filter((entry) => typeof entry === 'string'));
+    tabAllowedDomainsCache.set(tabId, domains);
+    return new Set(domains);
+  } catch {
+    return new Set();
+  }
+}
+
+async function setTabAllowedDomains(tabId, domains) {
+  const copy = new Set(domains);
+  tabAllowedDomainsCache.set(tabId, copy);
+
+  try {
+    const stored = await chrome.storage.session?.get?.(ALLOWED_DOMAINS_STORAGE_KEY);
+    const byTab = isRecord(stored?.[ALLOWED_DOMAINS_STORAGE_KEY])
+      ? { ...stored[ALLOWED_DOMAINS_STORAGE_KEY] }
+      : {};
+    byTab[String(tabId)] = [...copy];
+    await chrome.storage.session?.set?.({ [ALLOWED_DOMAINS_STORAGE_KEY]: byTab });
+  } catch {
+    // Session storage is a persistence enhancement; in-memory cache still works.
+  }
+}
+
+function clearTabAllowedDomains(tabId) {
+  chrome.storage.session
+    ?.get?.(ALLOWED_DOMAINS_STORAGE_KEY)
+    .then((stored) => {
+      if (!isRecord(stored?.[ALLOWED_DOMAINS_STORAGE_KEY])) {
+        return;
+      }
+      const byTab = { ...stored[ALLOWED_DOMAINS_STORAGE_KEY] };
+      delete byTab[String(tabId)];
+      return chrome.storage.session?.set?.({ [ALLOWED_DOMAINS_STORAGE_KEY]: byTab });
+    })
+    .catch(() => {});
+}
+
+async function getRememberedDomains() {
+  try {
+    const stored = await chrome.storage.local?.get?.(REMEMBERED_DOMAINS_STORAGE_KEY);
+    const list = Array.isArray(stored?.[REMEMBERED_DOMAINS_STORAGE_KEY])
+      ? stored[REMEMBERED_DOMAINS_STORAGE_KEY]
+      : [];
+    return new Set(list.filter((entry) => typeof entry === 'string'));
+  } catch {
+    return new Set();
+  }
+}
+
+async function addRememberedDomains(domains) {
+  try {
+    const existing = await getRememberedDomains();
+    for (const domain of domains) {
+      existing.add(domain);
+    }
+    await chrome.storage.local?.set?.({
+      [REMEMBERED_DOMAINS_STORAGE_KEY]: [...existing],
+    });
+  } catch {
+    // Non-fatal: tab-scoped allow still succeeded.
+  }
+}
+
+function getOriginFromUrl(rawUrl) {
+  if (!rawUrl) {
+    return undefined;
+  }
+  try {
+    return new URL(rawUrl).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+function expandDomainVariants(rawHostname) {
+  const hostname = String(rawHostname).trim().toLowerCase().replace(/\.$/, '');
+  if (!hostname) {
+    return [];
+  }
+  const domains = new Set([hostname]);
+  const isIp = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':');
+  if (hostname.startsWith('www.')) {
+    domains.add(hostname.slice(4));
+  } else if (hostname.includes('.') && !isIp) {
+    domains.add(`www.${hostname}`);
+  }
+  return [...domains];
 }
 
 function isCaptureVisibleTabPayload(value) {
@@ -413,7 +906,20 @@ function isAllowBlockedIframesPayload(value) {
     isRecord(value) &&
     typeof value.sessionId === 'string' &&
     typeof value.requestId === 'string' &&
-    typeof value.url === 'string'
+    typeof value.url === 'string' &&
+    (value.remember === undefined || typeof value.remember === 'boolean') &&
+    (value.domains === undefined ||
+      (Array.isArray(value.domains) && value.domains.every((domain) => typeof domain === 'string')))
+  );
+}
+
+function isProbePreviewUrlPayload(value) {
+  return (
+    isRecord(value) &&
+    typeof value.sessionId === 'string' &&
+    typeof value.requestId === 'string' &&
+    typeof value.url === 'string' &&
+    (value.embedderOrigin === undefined || typeof value.embedderOrigin === 'string')
   );
 }
 
