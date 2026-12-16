@@ -1,7 +1,8 @@
 /* global chrome */
 
-const DEFAULT_APP_ORIGIN = 'https://effectiveviewport.com';
-const LOCAL_APP_HOSTS = new Set(['localhost', '127.0.0.1']);
+import { PRODUCTION_APP_ORIGIN, isAllowedAppOrigin } from './app-origins.js';
+
+const DEFAULT_APP_ORIGIN = PRODUCTION_APP_ORIGIN;
 
 const action = document.querySelector('#open-effective-viewport');
 const status = document.querySelector('#popup-status');
@@ -35,7 +36,7 @@ async function getAppOrigin() {
     return DEFAULT_APP_ORIGIN;
   }
 
-  return isTrustedAppOrigin(effectiveViewportAppOrigin)
+  return isAllowedAppOrigin(effectiveViewportAppOrigin)
     ? effectiveViewportAppOrigin
     : DEFAULT_APP_ORIGIN;
 }
@@ -43,24 +44,10 @@ async function getAppOrigin() {
 async function createEffectiveViewportUrl(tabUrl) {
   const appUrl = new URL(await getAppOrigin());
   appUrl.pathname = '/board/';
-  appUrl.hash = '';
-  appUrl.searchParams.set('target', 'all');
-  appUrl.searchParams.set('url', tabUrl);
+  appUrl.search = '';
+  // Pass the URL in the fragment so it stays client-side and never appears in HTTP requests or server logs.
+  appUrl.hash = `url=${encodeURIComponent(tabUrl)}`;
   return appUrl.toString();
-}
-
-function isTrustedAppOrigin(origin) {
-  try {
-    const url = new URL(origin);
-
-    return (
-      url.hostname === 'effectiveviewport.com' ||
-      LOCAL_APP_HOSTS.has(url.hostname) ||
-      url.hostname.endsWith('.local')
-    );
-  } catch {
-    return false;
-  }
 }
 
 function isSupportedTabUrl(tabUrl) {

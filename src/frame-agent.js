@@ -262,9 +262,14 @@
       }
 
       const target = getFormTarget(event.target);
-      const formState = target ? getFormState(target) : null;
 
-      if (!target || !formState) {
+      if (!target || isSensitiveFormElement(target)) {
+        return;
+      }
+
+      const formState = getFormState(target);
+
+      if (!formState) {
         return;
       }
 
@@ -291,7 +296,7 @@
 
       const target = getFormTarget(event.target);
 
-      if (!target || isTextEditingKey(event.key)) {
+      if (!target || isSensitiveFormElement(target) || isTextEditingKey(event.key)) {
         return;
       }
 
@@ -387,7 +392,7 @@
     function replayFormState(payload) {
       const target = findElementFromCandidates(payload.candidates);
 
-      if (!target || !isFormElement(target)) {
+      if (!target || !isFormElement(target) || isSensitiveFormElement(target)) {
         return;
       }
 
@@ -399,7 +404,7 @@
     function replayKeyEvent(payload) {
       const target = findElementFromCandidates(payload.candidates);
 
-      if (!target) {
+      if (!target || isSensitiveFormElement(target)) {
         return;
       }
 
@@ -757,14 +762,25 @@
     });
   }
 
-  function addCandidate(candidates, seen, candidate) {
-    const key = `${candidate.kind}:${candidate.value}`;
+  const MAX_SELECTOR_CANDIDATES = 24;
+  const MAX_SELECTOR_CANDIDATE_VALUE_LENGTH = 512;
 
-    if (seen.has(key) || !candidate.value) {
+  function addCandidate(candidates, seen, candidate) {
+    if (candidates.length >= MAX_SELECTOR_CANDIDATES) {
       return;
     }
 
-    candidates.push(candidate);
+    const value =
+      typeof candidate.value === 'string'
+        ? candidate.value.slice(0, MAX_SELECTOR_CANDIDATE_VALUE_LENGTH)
+        : '';
+    const key = `${candidate.kind}:${value}`;
+
+    if (seen.has(key) || !value) {
+      return;
+    }
+
+    candidates.push({ kind: candidate.kind, value });
     seen.add(key);
   }
 
@@ -974,7 +990,40 @@
     ].includes(element.type);
   }
 
+  const SENSITIVE_AUTOCOMPLETE_TOKENS = new Set([
+    'current-password',
+    'new-password',
+    'one-time-code',
+  ]);
+  const MAX_FORM_VALUE_LENGTH = 8192;
+
+  function isSensitiveFormElement(element) {
+    if (!(element instanceof Element)) {
+      return false;
+    }
+
+    if (element instanceof HTMLInputElement && element.type.toLowerCase() === 'password') {
+      return true;
+    }
+
+    const autocomplete = element.getAttribute('autocomplete');
+    if (typeof autocomplete === 'string' && autocomplete.trim()) {
+      const tokens = autocomplete.toLowerCase().trim().split(/\s+/);
+      for (const token of tokens) {
+        if (SENSITIVE_AUTOCOMPLETE_TOKENS.has(token) || token.startsWith('cc-')) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
   function getFormState(element) {
+    if (isSensitiveFormElement(element)) {
+      return null;
+    }
+
     if (element instanceof HTMLInputElement) {
       if (element.type === 'checkbox' || element.type === 'radio') {
         return {
@@ -985,7 +1034,7 @@
 
       return {
         kind: 'value',
-        value: element.value,
+        value: element.value.slice(0, MAX_FORM_VALUE_LENGTH),
         selectionStart: element.selectionStart,
         selectionEnd: element.selectionEnd,
       };
@@ -994,7 +1043,7 @@
     if (element instanceof HTMLTextAreaElement) {
       return {
         kind: 'value',
-        value: element.value,
+        value: element.value.slice(0, MAX_FORM_VALUE_LENGTH),
         selectionStart: element.selectionStart,
         selectionEnd: element.selectionEnd,
       };
@@ -1003,14 +1052,16 @@
     if (element instanceof HTMLSelectElement) {
       return {
         kind: 'select',
-        values: [...element.selectedOptions].map((option) => option.value),
+        values: [...element.selectedOptions]
+          .slice(0, 128)
+          .map((option) => option.value.slice(0, MAX_SELECTOR_CANDIDATE_VALUE_LENGTH)),
       };
     }
 
     if (element.isContentEditable) {
       return {
         kind: 'contenteditable',
-        value: element.textContent ?? '',
+        value: (element.textContent ?? '').slice(0, MAX_FORM_VALUE_LENGTH),
       };
     }
 

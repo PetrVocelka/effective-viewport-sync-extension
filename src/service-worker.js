@@ -1,11 +1,13 @@
 /* global chrome */
 
+import { isAllowedAppOrigin } from './app-origins.js';
+
 const RUNTIME_APP_SYNC_STATE = 'EV_APP_SYNC_STATE';
 const RUNTIME_AUDIT_RESULT = 'EV_AUDIT_RESULT';
 const RUNTIME_ALLOW_BLOCKED_IFRAMES = 'EV_ALLOW_BLOCKED_IFRAMES';
 const RUNTIME_PROBE_PREVIEW_URL = 'EV_PROBE_PREVIEW_URL';
 const RUNTIME_CAPTURE_VISIBLE_TAB = 'EV_CAPTURE_VISIBLE_TAB';
-const RUNTIME_DOWNLOAD_CAPTURE = 'EV_DOWNLOAD_CAPTURE';
+const RUNTIME_BOARD_CLOSED = 'EV_BOARD_CLOSED';
 const RUNTIME_TRACKED_NAVIGATION = 'EV_TRACKED_NAVIGATION';
 const RUNTIME_FRAME_READY = 'EV_FRAME_READY';
 const RUNTIME_FRAME_NAVIGATION = 'EV_FRAME_NAVIGATION';
@@ -24,20 +26,76 @@ const FRAME_AGENT_SCRIPT = 'src/frame-agent.js';
 const FRAME_AGENT_INJECTION_THROTTLE_MS = 3000;
 const FRAME_HEADER_RULE_ID_OFFSET = 100000;
 const ALLOWED_DOMAINS_STORAGE_KEY = 'evAllowedDomainsByTab';
+const TAB_SESSIONS_STORAGE_KEY = 'evTabSessionsByTab';
 const REMEMBERED_DOMAINS_STORAGE_KEY = 'evRememberedPreviewDomains';
+const MAX_ID_LENGTH = 128;
+const MAX_URL_LENGTH = 4096;
+const MAX_FRAME_IDS = 64;
+const MAX_DOMAINS = 64;
+const MAX_CANDIDATES = 24;
+const MAX_CANDIDATE_VALUE_LENGTH = 512;
+const MAX_FORM_VALUE_LENGTH = 8192;
+const MAX_SELECT_VALUES = 128;
 const PROBE_MAX_REDIRECTS = 8;
 const PROBE_TIMEOUT_MS = 7500;
 const PROBE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const SESSION_STATE_REBROADCAST_DELAYS_MS = [80, 250, 750, 1500, 3000, 6000];
 const TRACKED_NAVIGATION_INTENT_WINDOW_MS = 30000;
 
+const APP_ONLY_MESSAGE_TYPES = new Set([
+  RUNTIME_APP_SYNC_STATE,
+  RUNTIME_ALLOW_BLOCKED_IFRAMES,
+  RUNTIME_PROBE_PREVIEW_URL,
+  RUNTIME_CAPTURE_VISIBLE_TAB,
+  RUNTIME_BOARD_CLOSED,
+]);
+
 const tabSessions = new Map();
 const tabAllowedDomainsCache = new Map();
+let sessionStorageWriteChain = Promise.resolve();
+
+function getSenderOrigin(sender) {
+  if (typeof sender.origin === 'string') {
+    return sender.origin;
+  }
+
+  try {
+    return new URL(sender.url).origin;
+  } catch {
+    return null;
+  }
+}
+
+function isAppSender(sender) {
+  if (sender.frameId !== 0 || sender.tab?.id === undefined) {
+    return false;
+  }
+
+  // Both origin and url must agree with the allowlist when present.
+  const origin = getSenderOrigin(sender);
+  let urlOrigin = origin;
+
+  if (typeof sender.url === 'string') {
+    try {
+      urlOrigin = new URL(sender.url).origin;
+    } catch {
+      return false;
+    }
+  }
+
+  return isAllowedAppOrigin(origin) && isAllowedAppOrigin(urlOrigin);
+}
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const tabId = sender.tab?.id;
 
   if (tabId === undefined || !isRecord(message)) {
+    return;
+  }
+
+  if (APP_ONLY_MESSAGE_TYPES.has(message.type) && !isAppSender(sender)) {
+    // Only the app's top frame may drive these; never answer anything else.
+    sendResponse({ ok: false, error: 'Request rejected: sender is not the Effective Viewport app.' });
     return;
   }
 
@@ -57,37 +115,38 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         .then(sendResponse)
         .catch(() => sendResponse({ ok: false, error: 'Could not capture the visible tab.' }));
       return true;
-    case RUNTIME_DOWNLOAD_CAPTURE:
-      handleCaptureDownload(tabId, message.payload)
-        .then(sendResponse)
-        .catch(() => sendResponse({ ok: false, error: 'Could not download the screenshot.' }));
-      return true;
-    case RUNTIME_APP_SYNC_STATE:
-      handleAppSyncState(tabId, sender, message.payload);
+    case RUNTIME_BOARD_CLOSED:
+      cleanupTabState(tabId);
+      sendResponse({ ok: true });
       break;
+    case RUNTIME_APP_SYNC_STATE:
+      handleAppSyncState(tabId, sender, message.payload)
+        .then(() => sendResponse({ ok: true }))
+        .catch(() => sendResponse({ ok: false }));
+      return true;
     case RUNTIME_AUDIT_RESULT:
-      handleAuditResult(tabId, message.payload);
+      void handleAuditResult(tabId, sender, message.payload).catch(() => {});
       break;
     case RUNTIME_FRAME_NAVIGATION:
-      handleFrameNavigation(tabId, sender, message.payload);
+      void handleFrameNavigation(tabId, sender, message.payload).catch(() => {});
       break;
     case RUNTIME_FRAME_READY:
-      handleFrameReady(tabId, sender, message.payload);
+      void handleFrameReady(tabId, sender, message.payload).catch(() => {});
       break;
     case RUNTIME_TRACKED_LINK_NAVIGATION:
-      handleTrackedLinkNavigation(tabId, sender, message.payload);
+      void handleTrackedLinkNavigation(tabId, sender, message.payload).catch(() => {});
       break;
     case RUNTIME_TRACKED_CLICK:
-      handleTrackedClick(tabId, sender, message.payload);
+      void handleTrackedClick(tabId, sender, message.payload).catch(() => {});
       break;
     case RUNTIME_TRACKED_FORM_STATE:
-      handleTrackedFormState(tabId, sender, message.payload);
+      void handleTrackedFormState(tabId, sender, message.payload).catch(() => {});
       break;
     case RUNTIME_TRACKED_KEY_EVENT:
-      handleTrackedKeyEvent(tabId, sender, message.payload);
+      void handleTrackedKeyEvent(tabId, sender, message.payload).catch(() => {});
       break;
     case RUNTIME_TRACKED_SCROLL_PROGRESS:
-      handleTrackedScrollProgress(tabId, sender, message.payload);
+      void handleTrackedScrollProgress(tabId, sender, message.payload).catch(() => {});
       break;
     default:
       break;
@@ -95,18 +154,57 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  tabSessions.delete(tabId);
-  tabAllowedDomainsCache.delete(tabId);
-  clearTabAllowedDomains(tabId);
-  removeFrameHeaderRule(tabId);
+  cleanupTabState(tabId);
 });
 
-function handleAppSyncState(tabId, sender, payload) {
+chrome.tabs.onReplaced?.addListener((_addedTabId, removedTabId) => {
+  cleanupTabState(removedTabId);
+});
+
+chrome.tabs.onUpdated?.addListener((tabId, changeInfo) => {
+  if (typeof changeInfo.url !== 'string') {
+    return;
+  }
+
+  if (!isPreviewBoardUrl(changeInfo.url)) {
+    cleanupTabState(tabId);
+  }
+});
+
+function isPreviewBoardUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (!isAllowedAppOrigin(parsed.origin)) {
+      return false;
+    }
+
+    const pathname = parsed.pathname;
+    return (
+      pathname === '/' ||
+      pathname.startsWith('/board') ||
+      pathname.startsWith('/viewer') ||
+      pathname.startsWith('/canvas') ||
+      pathname.startsWith('/devices')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function cleanupTabState(tabId) {
+  tabSessions.delete(tabId);
+  tabAllowedDomainsCache.delete(tabId);
+  clearTabSession(tabId);
+  clearTabAllowedDomains(tabId);
+  removeFrameHeaderRule(tabId);
+}
+
+async function handleAppSyncState(tabId, sender, payload) {
   if (!isAppSyncPayload(payload)) {
     return;
   }
 
-  const session = getTabSession(tabId);
+  const session = await getOrHydrateTabSession(tabId);
   const previousTrackedFrameId = session.state?.trackedFrameId ?? null;
   const previousTestUrl = session.state?.testUrl ?? null;
   const previousAuditRequestId = session.state?.auditRequestId ?? null;
@@ -138,6 +236,8 @@ function handleAppSyncState(tabId, sender, payload) {
     session.pendingTrackedNavigationUrl = null;
     session.lastTrackedNavigationIntentAt = 0;
   }
+
+  await persistTabSession(tabId, session);
 
   broadcastSessionState(tabId, session);
   scheduleSessionStateRebroadcasts(tabId, session, didAuditRequestChange);
@@ -193,25 +293,32 @@ function persistAppOrigin(rawUrl) {
   }
 
   try {
+    const origin = new URL(rawUrl).origin;
+
+    if (!isAllowedAppOrigin(origin)) {
+      return;
+    }
+
     chrome.storage.local.set({
-      effectiveViewportAppOrigin: new URL(rawUrl).origin,
+      effectiveViewportAppOrigin: origin,
     });
   } catch {
     // App origin is only a popup convenience; sync still works without it.
   }
 }
 
-function handleFrameReady(tabId, sender, payload) {
+async function handleFrameReady(tabId, sender, payload) {
   if (!isFrameReadyPayload(payload) || sender.frameId === undefined) {
     return;
   }
 
-  const session = getTabSession(tabId);
+  const session = await getOrHydrateTabSession(tabId);
   session.frames.set(sender.frameId, {
     sessionId: payload.sessionId,
     frameKey: payload.frameId,
     url: sender.url ?? payload.url,
   });
+  await persistTabSession(tabId, session);
 
   if (session.state?.sessionId === payload.sessionId) {
     sendToFrame(tabId, sender.frameId, {
@@ -225,8 +332,8 @@ function handleFrameReady(tabId, sender, payload) {
   }
 }
 
-function handleFrameNavigation(tabId, sender, payload) {
-  const session = tabSessions.get(tabId);
+async function handleFrameNavigation(tabId, sender, payload) {
+  const session = await getOrHydrateTabSession(tabId);
 
   if (!session?.state || sender.frameId === undefined || !isFrameNavigationPayload(payload)) {
     return;
@@ -236,6 +343,7 @@ function handleFrameNavigation(tabId, sender, payload) {
 
   if (frame && frame.sessionId === payload.sessionId && frame.frameKey === payload.frameId) {
     frame.url = payload.url;
+    await persistTabSession(tabId, session);
   }
 
   if (hasRecentTrackedNavigationIntent(session)) {
@@ -301,14 +409,24 @@ function sendTrackedNavigation(tabId, session, url, sessionId, frameId) {
   });
 }
 
-function handleAuditResult(tabId, payload) {
-  const session = tabSessions.get(tabId);
+async function handleAuditResult(tabId, sender, payload) {
+  const session = await getOrHydrateTabSession(tabId);
 
-  if (!session?.state || !isAuditResultPayload(payload)) {
+  if (!session?.state || sender.frameId === undefined || !isAuditResultPayload(payload)) {
     return;
   }
 
   if (payload.sessionId !== session.state.sessionId) {
+    return;
+  }
+
+  const registeredFrame = session.frames.get(sender.frameId);
+  if (
+    !registeredFrame ||
+    registeredFrame.sessionId !== session.state.sessionId ||
+    registeredFrame.frameKey !== payload.frameId ||
+    !session.state.frameIds.includes(payload.frameId)
+  ) {
     return;
   }
 
@@ -325,10 +443,19 @@ async function handleVisibleTabCapture(sender, payload) {
 
   const tabId = sender.tab?.id;
   const windowId = sender.tab?.windowId;
-  const session = tabId === undefined ? null : tabSessions.get(tabId);
+  const session = tabId === undefined ? null : await getOrHydrateTabSession(tabId);
 
   if (!session?.state || session.state.sessionId !== payload.sessionId) {
     return { ok: false, error: 'Sync session is not ready yet.' };
+  }
+
+  const [activeTab] =
+    windowId === undefined
+      ? await chrome.tabs.query({ active: true, currentWindow: true })
+      : await chrome.tabs.query({ active: true, windowId });
+
+  if (activeTab?.id !== tabId) {
+    return { ok: false, error: 'The Effective Viewport tab is not the active tab.' };
   }
 
   const dataUrl =
@@ -336,26 +463,6 @@ async function handleVisibleTabCapture(sender, payload) {
       ? await chrome.tabs.captureVisibleTab({ format: 'png' })
       : await chrome.tabs.captureVisibleTab(windowId, { format: 'png' });
   return { ok: true, dataUrl };
-}
-
-async function handleCaptureDownload(tabId, payload) {
-  if (!isCaptureDownloadPayload(payload)) {
-    return { ok: false, error: 'Invalid download request.' };
-  }
-
-  const session = tabSessions.get(tabId);
-
-  if (!session?.state || session.state.sessionId !== payload.sessionId) {
-    return { ok: false, error: 'Sync session is not ready yet.' };
-  }
-
-  await chrome.downloads.download({
-    url: payload.dataUrl,
-    filename: payload.filename,
-    saveAs: true,
-  });
-
-  return { ok: true };
 }
 
 async function handleAllowBlockedIframes(tabId, payload) {
@@ -817,6 +924,82 @@ async function setTabAllowedDomains(tabId, domains) {
   }
 }
 
+function enqueueSessionStorageUpdate(task) {
+  sessionStorageWriteChain = sessionStorageWriteChain.then(task, task).catch(() => {});
+  return sessionStorageWriteChain;
+}
+
+async function persistTabSession(tabId, session) {
+  const snapshot = {
+    appFrameId: session.appFrameId ?? 0,
+    state: session.state,
+    frames: [...session.frames.entries()].slice(-MAX_FRAME_IDS),
+  };
+
+  await enqueueSessionStorageUpdate(async () => {
+    const stored = await chrome.storage.session?.get?.(TAB_SESSIONS_STORAGE_KEY);
+    const byTab = isRecord(stored?.[TAB_SESSIONS_STORAGE_KEY])
+      ? { ...stored[TAB_SESSIONS_STORAGE_KEY] }
+      : {};
+    byTab[String(tabId)] = snapshot;
+    await chrome.storage.session?.set?.({ [TAB_SESSIONS_STORAGE_KEY]: byTab });
+  });
+}
+
+function clearTabSession(tabId) {
+  void enqueueSessionStorageUpdate(async () => {
+    const stored = await chrome.storage.session?.get?.(TAB_SESSIONS_STORAGE_KEY);
+    if (!isRecord(stored?.[TAB_SESSIONS_STORAGE_KEY])) {
+      return;
+    }
+    const byTab = { ...stored[TAB_SESSIONS_STORAGE_KEY] };
+    delete byTab[String(tabId)];
+    await chrome.storage.session?.set?.({ [TAB_SESSIONS_STORAGE_KEY]: byTab });
+  });
+}
+
+async function getOrHydrateTabSession(tabId) {
+  const existing = tabSessions.get(tabId);
+  if (existing && (existing.state || existing.hydrated)) {
+    return existing;
+  }
+
+  const session = getTabSession(tabId);
+  if (session.hydrated) {
+    return session;
+  }
+
+  try {
+    const stored = await chrome.storage.session?.get?.(TAB_SESSIONS_STORAGE_KEY);
+    const entry = stored?.[TAB_SESSIONS_STORAGE_KEY]?.[String(tabId)];
+    if (isRecord(entry)) {
+      if (typeof entry.appFrameId === 'number') {
+        session.appFrameId = entry.appFrameId;
+      }
+      if (!session.state && isRecord(entry.state)) {
+        session.state = entry.state;
+      }
+      if (Array.isArray(entry.frames)) {
+        for (const pair of entry.frames) {
+          if (
+            Array.isArray(pair) &&
+            typeof pair[0] === 'number' &&
+            isRecord(pair[1]) &&
+            !session.frames.has(pair[0])
+          ) {
+            session.frames.set(pair[0], pair[1]);
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-fatal: continue with in-memory session.
+  }
+
+  session.hydrated = true;
+  return session;
+}
+
 function clearTabAllowedDomains(tabId) {
   chrome.storage.session
     ?.get?.(ALLOWED_DOMAINS_STORAGE_KEY)
@@ -883,43 +1066,39 @@ function expandDomainVariants(rawHostname) {
   return [...domains];
 }
 
-function isCaptureVisibleTabPayload(value) {
-  return (
-    isRecord(value) && typeof value.sessionId === 'string' && typeof value.requestId === 'string'
-  );
+function isBoundedString(value, maxLength) {
+  return typeof value === 'string' && value.length <= maxLength;
 }
 
-function isCaptureDownloadPayload(value) {
+function isCaptureVisibleTabPayload(value) {
   return (
     isRecord(value) &&
-    typeof value.sessionId === 'string' &&
-    typeof value.requestId === 'string' &&
-    typeof value.dataUrl === 'string' &&
-    value.dataUrl.startsWith('data:image/png;base64,') &&
-    typeof value.filename === 'string' &&
-    value.filename.endsWith('.png')
+    isBoundedString(value.sessionId, MAX_ID_LENGTH) &&
+    isBoundedString(value.requestId, MAX_ID_LENGTH)
   );
 }
 
 function isAllowBlockedIframesPayload(value) {
   return (
     isRecord(value) &&
-    typeof value.sessionId === 'string' &&
-    typeof value.requestId === 'string' &&
-    typeof value.url === 'string' &&
+    isBoundedString(value.sessionId, MAX_ID_LENGTH) &&
+    isBoundedString(value.requestId, MAX_ID_LENGTH) &&
+    isBoundedString(value.url, MAX_URL_LENGTH) &&
     (value.remember === undefined || typeof value.remember === 'boolean') &&
     (value.domains === undefined ||
-      (Array.isArray(value.domains) && value.domains.every((domain) => typeof domain === 'string')))
+      (Array.isArray(value.domains) &&
+        value.domains.length <= MAX_DOMAINS &&
+        value.domains.every((domain) => isBoundedString(domain, 255))))
   );
 }
 
 function isProbePreviewUrlPayload(value) {
   return (
     isRecord(value) &&
-    typeof value.sessionId === 'string' &&
-    typeof value.requestId === 'string' &&
-    typeof value.url === 'string' &&
-    (value.embedderOrigin === undefined || typeof value.embedderOrigin === 'string')
+    isBoundedString(value.sessionId, MAX_ID_LENGTH) &&
+    isBoundedString(value.requestId, MAX_ID_LENGTH) &&
+    isBoundedString(value.url, MAX_URL_LENGTH) &&
+    (value.embedderOrigin === undefined || isBoundedString(value.embedderOrigin, MAX_URL_LENGTH))
   );
 }
 
@@ -961,8 +1140,8 @@ function getRequestDomains(rawUrl) {
   }
 }
 
-function handleTrackedLinkNavigation(tabId, sender, payload) {
-  const session = tabSessions.get(tabId);
+async function handleTrackedLinkNavigation(tabId, sender, payload) {
+  const session = await getOrHydrateTabSession(tabId);
 
   if (
     !session?.state ||
@@ -983,8 +1162,8 @@ function handleTrackedLinkNavigation(tabId, sender, payload) {
   sendTrackedNavigation(tabId, session, payload.url, payload.sessionId, payload.frameId);
 }
 
-function handleTrackedClick(tabId, sender, payload) {
-  const session = tabSessions.get(tabId);
+async function handleTrackedClick(tabId, sender, payload) {
+  const session = await getOrHydrateTabSession(tabId);
 
   if (
     !session?.state?.clickSyncEnabled ||
@@ -1007,8 +1186,8 @@ function handleTrackedClick(tabId, sender, payload) {
   });
 }
 
-function handleTrackedFormState(tabId, sender, payload) {
-  const session = tabSessions.get(tabId);
+async function handleTrackedFormState(tabId, sender, payload) {
+  const session = await getOrHydrateTabSession(tabId);
 
   if (
     !session?.state?.keySyncEnabled ||
@@ -1029,8 +1208,8 @@ function handleTrackedFormState(tabId, sender, payload) {
   });
 }
 
-function handleTrackedKeyEvent(tabId, sender, payload) {
-  const session = tabSessions.get(tabId);
+async function handleTrackedKeyEvent(tabId, sender, payload) {
+  const session = await getOrHydrateTabSession(tabId);
 
   if (
     !session?.state?.keySyncEnabled ||
@@ -1051,8 +1230,8 @@ function handleTrackedKeyEvent(tabId, sender, payload) {
   });
 }
 
-function handleTrackedScrollProgress(tabId, sender, payload) {
-  const session = tabSessions.get(tabId);
+async function handleTrackedScrollProgress(tabId, sender, payload) {
+  const session = await getOrHydrateTabSession(tabId);
 
   if (
     !session?.state?.scrollSyncEnabled ||
@@ -1136,6 +1315,7 @@ function getTabSession(tabId) {
   if (!session) {
     session = {
       appFrameId: 0,
+      hydrated: false,
       lastFrameAgentInjectionAt: 0,
       lastTrackedNavigationIntentAt: 0,
       pendingTrackedNavigationUrl: null,
@@ -1186,58 +1366,60 @@ function isTrackedInteractionSource(session, sender, payload) {
 function isAppSyncPayload(value) {
   return (
     isRecord(value) &&
-    typeof value.sessionId === 'string' &&
-    (typeof value.testUrl === 'string' || value.testUrl === null) &&
-    (typeof value.trackedFrameId === 'string' || value.trackedFrameId === null) &&
+    isBoundedString(value.sessionId, MAX_ID_LENGTH) &&
+    (value.testUrl === null || isBoundedString(value.testUrl, MAX_URL_LENGTH)) &&
+    (value.trackedFrameId === null || isBoundedString(value.trackedFrameId, MAX_ID_LENGTH)) &&
     typeof value.clickSyncEnabled === 'boolean' &&
     typeof value.scrollSyncEnabled === 'boolean' &&
     typeof value.keySyncEnabled === 'boolean' &&
     typeof value.auditEnabled === 'boolean' &&
-    typeof value.auditRequestId === 'string' &&
+    isBoundedString(value.auditRequestId, MAX_ID_LENGTH) &&
     Array.isArray(value.frameIds) &&
-    value.frameIds.every((frameId) => typeof frameId === 'string')
+    value.frameIds.length <= MAX_FRAME_IDS &&
+    value.frameIds.every((frameId) => isBoundedString(frameId, MAX_ID_LENGTH))
   );
 }
 
 function isFrameReadyPayload(value) {
   return (
     isRecord(value) &&
-    typeof value.sessionId === 'string' &&
-    typeof value.frameId === 'string' &&
-    typeof value.url === 'string'
+    isBoundedString(value.sessionId, MAX_ID_LENGTH) &&
+    isBoundedString(value.frameId, MAX_ID_LENGTH) &&
+    isBoundedString(value.url, MAX_URL_LENGTH)
   );
 }
 
 function isFrameNavigationPayload(value) {
   return (
     isRecord(value) &&
-    typeof value.sessionId === 'string' &&
-    typeof value.frameId === 'string' &&
-    typeof value.url === 'string'
+    isBoundedString(value.sessionId, MAX_ID_LENGTH) &&
+    isBoundedString(value.frameId, MAX_ID_LENGTH) &&
+    isBoundedString(value.url, MAX_URL_LENGTH)
   );
 }
 
 function isAuditResultPayload(value) {
   return (
     isRecord(value) &&
-    typeof value.sessionId === 'string' &&
-    typeof value.frameId === 'string' &&
+    isBoundedString(value.sessionId, MAX_ID_LENGTH) &&
+    isBoundedString(value.frameId, MAX_ID_LENGTH) &&
     value.check === 'horizontal-overflow' &&
     (value.status === 'pass' || value.status === 'fail') &&
     typeof value.overflowPx === 'number' &&
     (value.scrollbarSuppressedOverflowPx === undefined ||
       typeof value.scrollbarSuppressedOverflowPx === 'number') &&
     (value.scrollbarWidth === undefined || typeof value.scrollbarWidth === 'number') &&
-    (value.auditRequestId === undefined || typeof value.auditRequestId === 'string')
+    (value.auditRequestId === undefined || isBoundedString(value.auditRequestId, MAX_ID_LENGTH))
   );
 }
 
 function isTrackedClickPayload(value) {
   return (
     isRecord(value) &&
-    typeof value.sessionId === 'string' &&
-    typeof value.frameId === 'string' &&
+    isBoundedString(value.sessionId, MAX_ID_LENGTH) &&
+    isBoundedString(value.frameId, MAX_ID_LENGTH) &&
     Array.isArray(value.candidates) &&
+    value.candidates.length <= MAX_CANDIDATES &&
     value.candidates.every(isSelectorCandidate) &&
     isPointPayload(value.point)
   );
@@ -1246,42 +1428,64 @@ function isTrackedClickPayload(value) {
 function isTrackedLinkNavigationPayload(value) {
   return (
     isRecord(value) &&
-    typeof value.sessionId === 'string' &&
-    typeof value.frameId === 'string' &&
-    typeof value.url === 'string'
+    isBoundedString(value.sessionId, MAX_ID_LENGTH) &&
+    isBoundedString(value.frameId, MAX_ID_LENGTH) &&
+    isBoundedString(value.url, MAX_URL_LENGTH)
   );
 }
 
 function isTrackedFormStatePayload(value) {
-  return (
-    isRecord(value) &&
-    typeof value.sessionId === 'string' &&
-    typeof value.frameId === 'string' &&
-    Array.isArray(value.candidates) &&
-    value.candidates.every(isSelectorCandidate) &&
-    isRecord(value.formState) &&
-    typeof value.formState.kind === 'string'
-  );
+  if (
+    !isRecord(value) ||
+    !isBoundedString(value.sessionId, MAX_ID_LENGTH) ||
+    !isBoundedString(value.frameId, MAX_ID_LENGTH) ||
+    !Array.isArray(value.candidates) ||
+    value.candidates.length > MAX_CANDIDATES ||
+    !value.candidates.every(isSelectorCandidate) ||
+    !isRecord(value.formState) ||
+    typeof value.formState.kind !== 'string'
+  ) {
+    return false;
+  }
+
+  if (
+    value.formState.value !== undefined &&
+    !isBoundedString(value.formState.value, MAX_FORM_VALUE_LENGTH)
+  ) {
+    return false;
+  }
+
+  if (
+    value.formState.values !== undefined &&
+    (!Array.isArray(value.formState.values) ||
+      value.formState.values.length > MAX_SELECT_VALUES ||
+      !value.formState.values.every((entry) => isBoundedString(entry, MAX_CANDIDATE_VALUE_LENGTH)))
+  ) {
+    return false;
+  }
+
+  return true;
 }
 
 function isTrackedKeyEventPayload(value) {
   return (
     isRecord(value) &&
-    typeof value.sessionId === 'string' &&
-    typeof value.frameId === 'string' &&
+    isBoundedString(value.sessionId, MAX_ID_LENGTH) &&
+    isBoundedString(value.frameId, MAX_ID_LENGTH) &&
     Array.isArray(value.candidates) &&
+    value.candidates.length <= MAX_CANDIDATES &&
     value.candidates.every(isSelectorCandidate) &&
     isRecord(value.keyEvent) &&
-    typeof value.keyEvent.type === 'string' &&
-    typeof value.keyEvent.key === 'string'
+    isBoundedString(value.keyEvent.type, 32) &&
+    isBoundedString(value.keyEvent.key, 64)
   );
 }
 
 function isTrackedScrollPayload(value) {
   return (
     isRecord(value) &&
-    typeof value.sessionId === 'string' &&
-    typeof value.frameId === 'string' &&
+    isBoundedString(value.sessionId, MAX_ID_LENGTH) &&
+    isBoundedString(value.frameId, MAX_ID_LENGTH) &&
     typeof value.scrollXRatio === 'number' &&
     typeof value.scrollYRatio === 'number' &&
     typeof value.scrollXStart === 'boolean' &&
@@ -1294,8 +1498,8 @@ function isTrackedScrollPayload(value) {
 function isSelectorCandidate(value) {
   return (
     isRecord(value) &&
-    typeof value.kind === 'string' &&
-    typeof value.value === 'string' &&
+    isBoundedString(value.kind, 64) &&
+    isBoundedString(value.value, MAX_CANDIDATE_VALUE_LENGTH) &&
     value.value.length > 0
   );
 }

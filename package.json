@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/generate-icons.mjs && node scripts/check-extension.mjs",
-    "generate:icons": "node scripts/generate-icons.mjs"
+    "build:zip": "node scripts/generate-icons.mjs && node scripts/check-extension.mjs && node scripts/pack-extension.mjs",
+    "generate:icons": "node scripts/generate-icons.mjs",
+    "test": "node scripts/test-service-worker.mjs"
   }
 }

@@ -2,7 +2,9 @@
   "manifest_version": 3,
   "name": "Effective Viewport Sync",
   "version": "0.1.0",
-  "description": "Mirrors clicks and scroll intent across Effective Viewport canvas frames.",
+  "minimum_chrome_version": "116",
+  "homepage_url": "https://effectiveviewport.com",
+  "description": "Sync clicks, scroll, and typing across Effective Viewport frames, preview header-blocked sites, audit overflow, and capture views.",
   "icons": {
     "16": "icons/icon-16.png",
     "32": "icons/icon-32.png",
@@ -23,11 +25,11 @@
     "service_worker": "src/service-worker.js",
     "type": "module"
   },
-  "permissions": ["activeTab", "declarativeNetRequest", "downloads", "scripting", "storage"],
+  "permissions": ["activeTab", "declarativeNetRequest", "scripting", "storage"],
   "host_permissions": ["<all_urls>"],
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
+      "matches": ["https://effectiveviewport.com/*", "http://localhost/*", "http://127.0.0.1/*"],
       "js": ["src/app-bridge.js"],
       "run_at": "document_idle"
     },

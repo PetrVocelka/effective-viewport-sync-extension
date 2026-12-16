@@ -1,39 +1,51 @@
 # Effective Viewport Sync Extension
 
-Chrome extension that connects the [Effective Viewport](https://effectiveviewport.com) canvas board to real browser frames. With it, the board can mirror clicks and scroll intent across every previewed viewport at once and run **horizontal-overflow audits** on all of them in one pass — so you catch the layout that breaks on the viewport nobody picks first.
+Chrome extension that connects the [Effective Viewport](https://effectiveviewport.com/board/) board to real browser preview frames. With it, the board can preview header-blocked sites inside your board tab, mirror clicks, scrolling, and non-sensitive form inputs across every previewed viewport at once, run **horizontal-overflow audits** across all frames, and capture clean frame screenshots.
 
 ## What it does
 
-- Bridges the effectiveviewport.com canvas board with the framed preview tabs (`src/app-bridge.js`).
-- Injects a lightweight agent into each preview frame to measure scroll width, report overflow, and replay synced input (`src/frame-agent.js`).
-- Coordinates the frames from a service worker; the popup shows connection state.
+- Bridges the `effectiveviewport.com/board/` page with the framed preview windows (`src/app-bridge.js`).
+- Injects a lightweight agent into preview frames opened by the board to measure layout overflow (`scrollWidth` vs `clientWidth`) and replay synced clicks, scroll, and non-sensitive form inputs (`src/frame-agent.js`).
+- Coordinates frames and temporary, tab-scoped header rules in an MV3 service worker (`src/service-worker.js`) with `chrome.storage.session` persistence so sync and frame rules survive worker restarts.
+- Opens the current tab on the Effective Viewport board from the toolbar popup (`popup.html` / `src/popup.js`) using a client-side `#url=...` fragment so tested URLs never appear in server logs or analytics.
 
-## Why it needs broad permissions
+## Privacy & safety defaults
 
-You will be asked to grant `<all_urls>` host access. That is required because the sites you preview on the canvas board can be **any** URL — the frame agent must run inside those frames to measure their real layout (`scrollWidth` vs `clientWidth`) and sync scroll/clicks. The extension:
+- **Zero external servers:** measurements, interactions, and screenshots stay inside your browser tab.
+- **No password or payment mirroring:** `input[type="password"]` and fields with `autocomplete` tokens for `current-password`, `new-password`, `one-time-code`, or `cc-*` are never captured or mirrored.
+- **Tab-scoped header rules:** removing `X-Frame-Options` / `Content-Security-Policy` for a previewed site applies only to `sub_frame` requests inside the active Effective Viewport board tab, and is automatically removed when you navigate away or close the tab.
+- **Allowlisted app origins only:** only `https://effectiveviewport.com`, `http://localhost`, and `http://127.0.0.1` top-level frames may drive the extension.
 
-- only activates on the Effective Viewport canvas board and the frames it opens,
-- sends measurements to the board page only (no external servers),
-- stores nothing beyond local extension settings.
+## Why it needs `<all_urls>`
 
-The full source is in this repo, so you can audit exactly what runs.
+You preview arbitrary URLs — production sites, staging apps, or `localhost` builds — on the Effective Viewport board. The frame agent and tab-scoped preview rules need host access to whichever URL you choose to test.
 
 ## Install (load unpacked)
 
 1. Clone this repo.
-2. `yarn install && yarn build` — regenerates icons and validates the manifest (the extension itself is plain ES modules, no bundling).
+2. `yarn build` (or `node scripts/generate-icons.mjs && node scripts/check-extension.mjs`) — regenerates icons and validates the manifest (no bundler required).
 3. Open `chrome://extensions`, enable **Developer mode**.
 4. **Load unpacked** → select the repo folder.
-5. Open [effectiveviewport.com/canvas/](https://effectiveviewport.com/canvas/) — the board detects the extension and unlocks synced audits.
+5. Open [effectiveviewport.com/board/](https://effectiveviewport.com/board/) — the board detects the extension automatically.
 
-## Development
+## Package for Chrome Web Store
 
-- `src/service-worker.js` — background coordination.
-- `src/app-bridge.js` — content script for the board page.
-- `src/frame-agent.js` — content script injected into preview frames.
-- `scripts/check-extension.mjs` — sanity checks for the manifest and files.
+```bash
+node scripts/generate-icons.mjs && node scripts/check-extension.mjs && node scripts/pack-extension.mjs
+```
 
-No build step is needed for code changes — hit reload on `chrome://extensions`.
+Produces a clean archive in `dist/effective-viewport-sync-v0.1.0.zip` containing only `manifest.json`, `popup.html`, `icons/`, and `src/`.
+
+## Verification & tests
+
+```bash
+# Service-worker unit/contract tests
+node scripts/test-service-worker.mjs
+
+# End-to-end Playwright security & hardening suites (uses Playwright from ../effective-viewport)
+node tests/origin-gate.e2e.mjs
+node tests/cws-hardening.e2e.mjs
+```
 
 ## License
 

@@ -1,6 +1,29 @@
 /* global chrome */
 
 (() => {
+  // Defense in depth: mirrors src/app-origins.js (content scripts cannot import modules).
+  // The service worker enforces the same allowlist on every app-only message.
+  const isAllowedAppOrigin = (origin) => {
+    if (origin === 'https://effectiveviewport.com') {
+      return true;
+    }
+
+    try {
+      const url = new URL(origin);
+      return (
+        url.origin === origin &&
+        url.protocol === 'http:' &&
+        (url.hostname === 'localhost' || url.hostname === '127.0.0.1')
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  if (window.top !== window || !isAllowedAppOrigin(window.location.origin)) {
+    return;
+  }
+
   const cleanupKey = '__effectiveViewportAppBridgeCleanup';
 
   if (typeof globalThis[cleanupKey] === 'function') {
@@ -11,6 +34,20 @@
     }
   }
 
+  const EXTENSION_PROTOCOL_VERSION = 2;
+  const EXTENSION_CAPABILITIES = [
+    'sync',
+    'audit',
+    'allow-blocked-iframes',
+    'probe-preview-url',
+    'capture-visible-tab',
+  ];
+  const EXTENSION_VERSION = chrome.runtime.getManifest?.().version ?? '0.0.0';
+  const MAX_ID_LENGTH = 128;
+  const MAX_URL_LENGTH = 4096;
+  const MAX_FRAME_IDS = 64;
+  const MAX_DOMAINS = 64;
+
   const appSyncStateMessage = 'effective-viewport:sync-state:v2';
   const appAuditResultMessage = 'effective-viewport:audit-result';
   const appExtensionReadyMessage = 'effective-viewport:extension-ready';
@@ -20,8 +57,6 @@
   const appProbePreviewUrlResultMessage = 'effective-viewport:probe-preview-url-result';
   const appCaptureVisibleTabMessage = 'effective-viewport:capture-visible-tab';
   const appCaptureVisibleTabResultMessage = 'effective-viewport:capture-visible-tab-result';
-  const appDownloadCaptureMessage = 'effective-viewport:download-capture';
-  const appDownloadCaptureResultMessage = 'effective-viewport:download-capture-result';
   const appTrackedNavigationMessage = 'effective-viewport:tracked-navigation';
   const extensionStatusMessage = 'effective-viewport:extension-status';
   const runtimeAppSyncStateMessage = 'EV_APP_SYNC_STATE';
@@ -29,7 +64,7 @@
   const runtimeAllowBlockedIframesMessage = 'EV_ALLOW_BLOCKED_IFRAMES';
   const runtimeProbePreviewUrlMessage = 'EV_PROBE_PREVIEW_URL';
   const runtimeCaptureVisibleTabMessage = 'EV_CAPTURE_VISIBLE_TAB';
-  const runtimeDownloadCaptureMessage = 'EV_DOWNLOAD_CAPTURE';
+  const runtimeBoardClosedMessage = 'EV_BOARD_CLOSED';
   const runtimeTrackedNavigationMessage = 'EV_TRACKED_NAVIGATION';
   const extensionRootSelector =
     '[data-effective-viewport-canvas="true"], [data-effective-viewport-extension-root="true"]';
@@ -97,11 +132,6 @@
       return;
     }
 
-    if (isAppDownloadCaptureRequest(event.data)) {
-      sendDownloadCaptureRequest(event.data);
-      return;
-    }
-
     if (!isAppSyncState(event.data)) {
       return;
     }
@@ -125,17 +155,30 @@
     );
   };
 
+  const handlePageHide = () => {
+    try {
+      chrome.runtime.sendMessage({ type: runtimeBoardClosedMessage }).catch(() => {});
+    } catch {
+      // Ignore invalidated extension contexts during teardown.
+    }
+  };
+
   chrome.runtime.onMessage.addListener(handleRuntimeMessage);
   window.addEventListener('message', handleWindowMessage);
+  window.addEventListener('pagehide', handlePageHide);
   window.postMessage(
     {
       type: appExtensionReadyMessage,
+      protocolVersion: EXTENSION_PROTOCOL_VERSION,
+      extensionVersion: EXTENSION_VERSION,
+      capabilities: EXTENSION_CAPABILITIES,
     },
     window.location.origin,
   );
 
   globalThis[cleanupKey] = () => {
     window.removeEventListener('message', handleWindowMessage);
+    window.removeEventListener('pagehide', handlePageHide);
     try {
       chrome.runtime.onMessage.removeListener(handleRuntimeMessage);
     } catch {
@@ -161,6 +204,9 @@
         type: extensionStatusMessage,
         sessionId,
         isConnected,
+        protocolVersion: EXTENSION_PROTOCOL_VERSION,
+        extensionVersion: EXTENSION_VERSION,
+        capabilities: EXTENSION_CAPABILITIES,
       },
       window.location.origin,
     );
@@ -318,54 +364,8 @@
     );
   }
 
-  function sendDownloadCaptureRequest(request) {
-    const fallbackError = 'Could not download the screenshot. Try reloading the Sync extension.';
-
-    try {
-      chrome.runtime
-        .sendMessage({
-          type: runtimeDownloadCaptureMessage,
-          payload: {
-            sessionId: request.sessionId,
-            requestId: request.requestId,
-            dataUrl: request.dataUrl,
-            filename: request.filename,
-          },
-        })
-        .then((response) => {
-          window.postMessage(
-            {
-              type: appDownloadCaptureResultMessage,
-              sessionId: request.sessionId,
-              requestId: request.requestId,
-              ok: Boolean(response?.ok),
-              error: typeof response?.error === 'string' ? response.error : undefined,
-            },
-            window.location.origin,
-          );
-          postExtensionStatus(request.sessionId, true);
-        })
-        .catch(() => {
-          postDownloadCaptureError(request, fallbackError);
-          postExtensionStatus(request.sessionId, false);
-        });
-    } catch {
-      postDownloadCaptureError(request, fallbackError);
-      postExtensionStatus(request.sessionId, false);
-    }
-  }
-
-  function postDownloadCaptureError(request, error) {
-    window.postMessage(
-      {
-        type: appDownloadCaptureResultMessage,
-        sessionId: request.sessionId,
-        requestId: request.requestId,
-        ok: false,
-        error,
-      },
-      window.location.origin,
-    );
+  function isBoundedString(value, maxLength) {
+    return typeof value === 'string' && value.length <= maxLength;
   }
 
   function isAppSyncState(value) {
@@ -376,15 +376,17 @@
     return (
       value.type === appSyncStateMessage &&
       value.source === 'effective-viewport' &&
-      typeof value.sessionId === 'string' &&
-      (typeof value.testUrl === 'string' || value.testUrl === null) &&
-      (typeof value.trackedFrameId === 'string' || value.trackedFrameId === null) &&
+      isBoundedString(value.sessionId, MAX_ID_LENGTH) &&
+      (value.testUrl === null || isBoundedString(value.testUrl, MAX_URL_LENGTH)) &&
+      (value.trackedFrameId === null || isBoundedString(value.trackedFrameId, MAX_ID_LENGTH)) &&
       typeof value.clickSyncEnabled === 'boolean' &&
       typeof value.scrollSyncEnabled === 'boolean' &&
       typeof value.keySyncEnabled === 'boolean' &&
       typeof value.auditEnabled === 'boolean' &&
-      typeof value.auditRequestId === 'string' &&
-      Array.isArray(value.frameIds)
+      isBoundedString(value.auditRequestId, MAX_ID_LENGTH) &&
+      Array.isArray(value.frameIds) &&
+      value.frameIds.length <= MAX_FRAME_IDS &&
+      value.frameIds.every((frameId) => isBoundedString(frameId, MAX_ID_LENGTH))
     );
   }
 
@@ -394,8 +396,8 @@
       typeof value === 'object' &&
       value.type === appCaptureVisibleTabMessage &&
       value.source === 'effective-viewport' &&
-      typeof value.sessionId === 'string' &&
-      typeof value.requestId === 'string'
+      isBoundedString(value.sessionId, MAX_ID_LENGTH) &&
+      isBoundedString(value.requestId, MAX_ID_LENGTH)
     );
   }
 
@@ -405,13 +407,14 @@
       typeof value === 'object' &&
       value.type === appAllowBlockedIframesMessage &&
       value.source === 'effective-viewport' &&
-      typeof value.sessionId === 'string' &&
-      typeof value.requestId === 'string' &&
-      typeof value.url === 'string' &&
+      isBoundedString(value.sessionId, MAX_ID_LENGTH) &&
+      isBoundedString(value.requestId, MAX_ID_LENGTH) &&
+      isBoundedString(value.url, MAX_URL_LENGTH) &&
       (value.remember === undefined || typeof value.remember === 'boolean') &&
       (value.domains === undefined ||
         (Array.isArray(value.domains) &&
-          value.domains.every((domain) => typeof domain === 'string')))
+          value.domains.length <= MAX_DOMAINS &&
+          value.domains.every((domain) => isBoundedString(domain, 255))))
     );
   }
 
@@ -421,22 +424,9 @@
       typeof value === 'object' &&
       value.type === appProbePreviewUrlMessage &&
       value.source === 'effective-viewport' &&
-      typeof value.sessionId === 'string' &&
-      typeof value.requestId === 'string' &&
-      typeof value.url === 'string'
-    );
-  }
-
-  function isAppDownloadCaptureRequest(value) {
-    return (
-      value &&
-      typeof value === 'object' &&
-      value.type === appDownloadCaptureMessage &&
-      value.source === 'effective-viewport' &&
-      typeof value.sessionId === 'string' &&
-      typeof value.requestId === 'string' &&
-      typeof value.dataUrl === 'string' &&
-      typeof value.filename === 'string'
+      isBoundedString(value.sessionId, MAX_ID_LENGTH) &&
+      isBoundedString(value.requestId, MAX_ID_LENGTH) &&
+      isBoundedString(value.url, MAX_URL_LENGTH)
     );
   }
 
