@@ -1,6 +1,7 @@
 // End-to-end test for the app-origin gate. Run: node tests/origin-gate.e2e.mjs
 // Env: EXT_DIR=<path> to test another copy of the extension (default: this repo).
 // Uses Playwright from the web app repo's node_modules; installs nothing.
+// Env: EV_WEB_REPO=<path> when the web app repo is not checked out next to this one.
 import { createRequire } from 'node:module';
 import http from 'node:http';
 import path from 'node:path';
@@ -8,12 +9,11 @@ import { fileURLToPath } from 'node:url';
 import { readFileSync, writeFileSync, cpSync, mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 
-const require = createRequire(
-  '/Users/petrvocelka/Dev/products/effective-viewport/effective-viewport/package.json',
-);
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const webRepo = path.resolve(process.env.EV_WEB_REPO ?? path.join(repoRoot, '..', 'effective-viewport'));
+const require = createRequire(path.join(webRepo, 'package.json'));
 const { chromium } = require('playwright');
 
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const extPath = path.resolve(process.env.EXT_DIR ?? repoRoot);
 const NEGATIVE_WAIT_MS = 2500;
 

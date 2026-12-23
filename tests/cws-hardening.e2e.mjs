@@ -1,17 +1,18 @@
 // End-to-end test for CWS hardening: multi-domain DNR, navigation cleanup,
 // MV3 SW restart survival, password/sensitive field exclusion, and overflow audit.
 // Run: node tests/cws-hardening.e2e.mjs
+// Uses Playwright from the web app repo's node_modules; installs nothing.
+// Env: EV_WEB_REPO=<path> when the web app repo is not checked out next to this one.
 import { createRequire } from 'node:module';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const require = createRequire(
-  '/Users/petrvocelka/Dev/products/effective-viewport/effective-viewport/package.json',
-);
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const webRepo = path.resolve(process.env.EV_WEB_REPO ?? path.join(repoRoot, '..', 'effective-viewport'));
+const require = createRequire(path.join(webRepo, 'package.json'));
 const { chromium } = require('playwright');
 
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const extPath = path.resolve(process.env.EXT_DIR ?? repoRoot);
 
 let failures = 0;
