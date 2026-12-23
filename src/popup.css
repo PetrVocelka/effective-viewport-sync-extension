@@ -12,7 +12,7 @@ body {
 
 .popup {
   background:
-    radial-gradient(circle at top left, rgba(74, 222, 128, 0.16), transparent 45%),
+    radial-gradient(circle at top left, rgba(11, 187, 136, 0.16), transparent 45%),
     linear-gradient(180deg, #111827, #020617);
   color: #e8ebf2;
   display: grid;
@@ -48,10 +48,10 @@ body {
 }
 
 .popup__action {
-  background: #4ade80;
+  background: #0bbb88;
   border: 0;
   border-radius: 0.55rem;
-  color: #07100a;
+  color: #05130f;
   cursor: pointer;
   font: inherit;
   font-size: 0.88rem;
@@ -60,11 +60,11 @@ body {
 }
 
 .popup__action:hover {
-  background: #86efac;
+  background: #0dcc97;
 }
 
 .popup__action:focus-visible {
-  outline: 2px solid rgba(134, 239, 172, 0.65);
+  outline: 2px solid rgba(11, 187, 136, 0.65);
   outline-offset: 2px;
 }
 
