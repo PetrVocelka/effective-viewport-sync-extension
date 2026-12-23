@@ -7,11 +7,10 @@ Chrome extension that connects the [Effective Viewport](https://effectiveviewpor
 - Bridges the `effectiveviewport.com/board/` page with the framed preview windows (`src/app-bridge.js`).
 - Injects a lightweight agent into preview frames opened by the board to measure layout overflow (`scrollWidth` vs `clientWidth`) and replay synced clicks, scroll, and non-sensitive form inputs (`src/frame-agent.js`).
 - Coordinates frames and temporary, tab-scoped header rules in an MV3 service worker (`src/service-worker.js`) with `chrome.storage.session` persistence so sync and frame rules survive worker restarts.
-- Opens the current tab on the Effective Viewport board from the toolbar popup (`popup.html` / `src/popup.js`) using a client-side `#url=...` fragment so tested URLs never appear in server logs or analytics.
+- Opens the current tab on the Effective Viewport board from the toolbar popup (`popup.html` / `src/popup.js`) using a client-side `#url=...` fragment.
 
 ## Privacy & safety defaults
 
-- **Zero external servers:** measurements, interactions, and screenshots stay inside your browser tab.
 - **No password or payment mirroring:** `input[type="password"]` and fields with `autocomplete` tokens for `current-password`, `new-password`, `one-time-code`, or `cc-*` are never captured or mirrored.
 - **Tab-scoped header rules:** removing `X-Frame-Options` / `Content-Security-Policy` for a previewed site applies only to `sub_frame` requests inside the active Effective Viewport board tab, and is automatically removed when you navigate away or close the tab.
 - **Allowlisted app origins only:** only `https://effectiveviewport.com`, `http://localhost`, and `http://127.0.0.1` top-level frames may drive the extension.
